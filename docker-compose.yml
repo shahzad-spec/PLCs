@@ -27,6 +27,8 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_URL: https://plc-api.askiiot.online
+        NEXT_PUBLIC_LOOM_PANEL_URL: http://10.130.70.10:80
+        NEXT_PUBLIC_LOOM_PANEL_LABEL: "Loom 3 Operating Panel"
     container_name: plc-frontend
     ports:
       - "3100:3000"
