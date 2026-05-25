@@ -1,0 +1,116 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci --ignore-scripts || npm install
+
+      - name: Lint frontend
+        working-directory: frontend
+        run: npx next lint
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+        env:
+          NEXT_PUBLIC_API_URL: http://localhost:8100
+
+      - name: Build backend Docker image
+        run: docker build -t plc-backend-test ./backend
+
+      - name: Build frontend Docker image
+        run: docker build -t plc-frontend-test --build-arg NEXT_PUBLIC_API_URL=http://localhost:8100 ./frontend
+
+  deploy:
+    needs: test
+    runs-on: self-hosted
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 15
+    env:
+      PROJECT_DIR: "C:\\Users\\askii\\Documents\\PLCs\\plc-monitoring-dashboard"
+    steps:
+      - name: Verify Docker
+        run: docker info
+
+      - name: Pull latest code
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          git fetch origin main
+          git reset --hard origin/main
+        shell: powershell
+
+      - name: Stop old containers
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          docker compose down
+        shell: powershell
+        continue-on-error: true
+
+      - name: Build and start
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: docker compose up -d --build
+
+      - name: Wait for startup
+        run: Start-Sleep -Seconds 25
+        shell: powershell
+
+      - name: Health check
+        run: |
+          $maxRetries = 12
+          $retry = 0
+          $success = $false
+          while ($retry -lt $maxRetries -and -not $success) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:8100/health" -UseBasicParsing -TimeoutSec 5
+              $body = $r.Content | ConvertFrom-Json
+              if ($body.status -eq 'ok') { $success = $true }
+              else { throw "degraded: $($body.status)" }
+            } catch {
+              $retry++
+              Write-Host "Retry $retry/$maxRetries - $_"
+              Start-Sleep -Seconds 5
+            }
+          }
+          if (-not $success) {
+            docker compose -f "${{ env.PROJECT_DIR }}\docker-compose.yml" logs
+            exit 1
+          }
+        shell: powershell
+
+      - name: Deployment summary
+        if: always()
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          Write-Host "Deployed ${{ github.sha }} on ${{ github.ref_name }} by ${{ github.actor }}"
+          docker compose ps
+        shell: powershell

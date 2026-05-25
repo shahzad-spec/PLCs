@@ -29,10 +29,11 @@ class PLCConfig:
 
 
 class PLCInputStatus:
-    def __init__(self, bit_position: int, is_on: bool, description: str = ""):
+    def __init__(self, bit_position: int, is_on: bool, description: str = "", is_alarm: bool = False):
         self.bit_position = bit_position
         self.is_on = is_on
         self.description = description
+        self.is_alarm = is_alarm
 
     def to_dict(self) -> dict:
         return {
@@ -40,6 +41,7 @@ class PLCInputStatus:
             "is_on": self.is_on,
             "description": self.description,
             "label": f"I0.{self.bit_position}",
+            "is_alarm": self.is_alarm,
         }
 
 
@@ -51,6 +53,8 @@ class PLCData:
         self.input_register_value: int = 0
         self.connection_status = "connected"
         self.error_message: Optional[str] = None
+        self.temp_pv: Optional[float] = None
+        self.temp_sv: Optional[float] = None
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +66,8 @@ class PLCData:
             "error_message": self.error_message,
             "total_inputs_on": sum(1 for inp in self.inputs if inp.is_on),
             "total_inputs": max(len(self.inputs), INPUT_BITS_PER_REGISTER),
+            "temp_pv": self.temp_pv,
+            "temp_sv": self.temp_sv,
         }
 
 
@@ -78,6 +84,8 @@ class PLCService:
         settings.PLC_PORT,
     )
 
+    PLC1_ALARM_BITS = {6, 9}
+
     PLC1_INPUT_DESCRIPTIONS = [
         "Thermal boiler pumps running",
         "Thermal boiler blower fan running",
@@ -85,10 +93,10 @@ class PLCService:
         "No fault/lockout/fluid error/gas leak",
         "Spinner cleaning oven cycle started",
         "Spinner cleaning oven no post burner fault",
-        "",
-        "",
-        "",
-        "",
+        "Extra low water alarm",
+        "Water pump running (tank filling)",
+        "Steam production / burner ON",
+        "Burner lockout alarm",
         "",
         "",
         "",
@@ -156,7 +164,7 @@ class PLCService:
         return await loop.run_in_executor(None, client.connect)
 
     async def read_plc_data(
-        self, config: PLCConfig, input_descriptions: List[str]
+        self, config: PLCConfig, input_descriptions: List[str], alarm_bits: set = None
     ) -> PLCData:
         timestamp = time.time()
         data = PLCData(config.name, timestamp)
@@ -176,7 +184,7 @@ class PLCService:
                         config.name,
                         config.connection_string,
                     )
-                    self._populate_disconnected_inputs(data, input_descriptions)
+                    self._populate_disconnected_inputs(data, input_descriptions, alarm_bits)
                     self._connection_failures[config.name] = (
                         self._connection_failures.get(config.name, 0) + 1
                     )
@@ -203,7 +211,7 @@ class PLCService:
                 data.error_message = f"Error reading registers: {result}"
                 data.input_register_value = 0
                 logger.error("Error reading from %s: %s", config.name, result)
-                self._populate_disconnected_inputs(data, input_descriptions)
+                self._populate_disconnected_inputs(data, input_descriptions, alarm_bits)
                 self._connection_failures[config.name] = (
                     self._connection_failures.get(config.name, 0) + 1
                 )
@@ -227,9 +235,42 @@ class PLCService:
                     if bit < len(input_descriptions)
                     else ""
                 )
-                data.inputs.append(PLCInputStatus(bit, is_on, description))
+                is_alarm = (alarm_bits or set()) and bit in alarm_bits
+                data.inputs.append(PLCInputStatus(bit, is_on, description, is_alarm))
 
             self._connection_failures[config.name] = 0
+
+            if config.name == self.PLC1_CONFIG.name:
+                try:
+                    temp_result = await loop.run_in_executor(
+                        None,
+                        lambda: client.read_holding_registers(
+                            address=settings.TEMP_REGISTER_ADDRESS,
+                            count=settings.TEMP_REGISTER_COUNT,
+                            slave=settings.TEMP_REGISTER_SLAVE_ID,
+                        ),
+                    )
+                    if not temp_result.isError():
+                        data.temp_pv = temp_result.registers[0] / 10.0
+                        data.temp_sv = temp_result.registers[1] / 10.0
+                        logger.info(
+                            "%s - Steam boiler temp PV: %.1f C, SV: %.1f C",
+                            config.name,
+                            data.temp_pv,
+                            data.temp_sv,
+                        )
+                    else:
+                        logger.warning(
+                            "Error reading steam boiler temp from %s: %s",
+                            config.name,
+                            temp_result,
+                        )
+                except Exception as e:
+                    logger.warning(
+                        "Exception reading steam boiler temp from %s: %s",
+                        config.name,
+                        e,
+                    )
 
             logger.info(
                 "%s - Total inputs ON: %d/%d",
@@ -242,7 +283,7 @@ class PLCService:
             data.connection_status = "error"
             data.error_message = f"Modbus error: {str(e)}"
             data.input_register_value = 0
-            self._populate_disconnected_inputs(data, input_descriptions)
+            self._populate_disconnected_inputs(data, input_descriptions, alarm_bits)
             self._connection_failures[config.name] = (
                 self._connection_failures.get(config.name, 0) + 1
             )
@@ -251,7 +292,7 @@ class PLCService:
             data.connection_status = "error"
             data.error_message = f"Unexpected error: {str(e)}"
             data.input_register_value = 0
-            self._populate_disconnected_inputs(data, input_descriptions)
+            self._populate_disconnected_inputs(data, input_descriptions, alarm_bits)
             self._connection_failures[config.name] = (
                 self._connection_failures.get(config.name, 0) + 1
             )
@@ -261,11 +302,12 @@ class PLCService:
         return data
 
     def _populate_disconnected_inputs(
-        self, data: PLCData, descriptions: List[str]
+        self, data: PLCData, descriptions: List[str], alarm_bits: set = None
     ) -> None:
         for bit in range(INPUT_BITS_PER_REGISTER):
             description = descriptions[bit] if bit < len(descriptions) else ""
-            data.inputs.append(PLCInputStatus(bit, False, description))
+            is_alarm = (alarm_bits or set()) and bit in alarm_bits
+            data.inputs.append(PLCInputStatus(bit, False, description, is_alarm))
 
     async def get_plc1_data(self) -> PLCData:
         cached = self._last_data.get(self.PLC1_CONFIG.name)
@@ -276,7 +318,7 @@ class PLCService:
         ):
             return cached
         return await self.read_plc_data(
-            self.PLC1_CONFIG, self.PLC1_INPUT_DESCRIPTIONS
+            self.PLC1_CONFIG, self.PLC1_INPUT_DESCRIPTIONS, self.PLC1_ALARM_BITS
         )
 
     async def get_plc2_data(self) -> PLCData:

@@ -4,9 +4,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.endpoints import plc
+from app.api.endpoints import plc, temperature, live
 from app.config import settings
 from app.services.plc_service import get_plc_service
+from app.services.polling_service import get_polling_service
+from app.services.influxdb_service import get_influxdb_service
 
 logging.basicConfig(
     level=getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO),
@@ -24,8 +26,19 @@ async def lifespan(app: FastAPI):
         settings.PLC2_HOST,
         settings.PLC_PORT,
     )
+    
+    polling_service = get_polling_service()
+    await polling_service.start()
+    
     yield
-    logger.info("Shutting down - closing PLC connections")
+    
+    logger.info("Shutting down - stopping background services and connections")
+    
+    await polling_service.stop()
+    
+    influx_service = get_influxdb_service()
+    influx_service.close()
+    
     service = get_plc_service()
     service.close_all()
 
@@ -45,6 +58,8 @@ app.add_middleware(
 )
 
 app.include_router(plc.router, prefix="/api/plc", tags=["PLC Monitoring"])
+app.include_router(temperature.router, prefix="/api/temperature", tags=["Temperature"])
+app.include_router(live.router, prefix="/api/live", tags=["Live Data"])
 
 
 @app.get("/health")
